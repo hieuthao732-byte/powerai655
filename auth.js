@@ -53,24 +53,33 @@
     if(!data)return `Lỗi kết nối (${status})`;
     return data.msg||data.message||data.error_description||data.error||`Lỗi kết nối (${status})`;
   }
-  async function request(path,{method='GET',body=null,headers={},auth=false,timeoutMs=12000}={}){
+  async function request(path,{method='GET',body=null,headers={},auth=false,timeoutMs=15000}={}){
     let active=session;
     if(auth){active=await ensureFreshSession();if(!active?.access_token)throw new Error('Phiên đăng nhập đã hết hạn. Hãy đăng nhập lại.')}
-    const controller=new AbortController();
-    const timer=setTimeout(()=>controller.abort(),timeoutMs);
-    try{
-      const h={apikey:SUPABASE_KEY,...headers};
-      if(body!==null)h['Content-Type']='application/json';
-      if(auth&&active?.access_token)h.Authorization=`Bearer ${active.access_token}`;
-      const res=await fetch(SUPABASE_URL+path,{method,headers:h,body:body===null?undefined:JSON.stringify(body),signal:controller.signal});
-      const text=await res.text();
-      let data=null; if(text){try{data=JSON.parse(text)}catch{data=text}}
-      if(!res.ok)throw new Error(parseError(typeof data==='string'?{message:data}:data,res.status));
-      return data;
-    }catch(e){
-      if(e?.name==='AbortError')throw new Error('Kết nối quá thời gian. Hãy thử lại.');
-      throw e;
-    }finally{clearTimeout(timer)}
+    const maxAttempts=2;
+    let lastError=null;
+    for(let attempt=0;attempt<maxAttempts;attempt++){
+      const controller=new AbortController();
+      const timer=setTimeout(()=>controller.abort(),timeoutMs);
+      try{
+        const h={apikey:SUPABASE_KEY,...headers};
+        if(body!==null)h['Content-Type']='application/json';
+        if(auth&&active?.access_token)h.Authorization=`Bearer ${active.access_token}`;
+        const res=await fetch(SUPABASE_URL+path,{method,headers:h,body:body===null?undefined:JSON.stringify(body),signal:controller.signal});
+        const text=await res.text();
+        let data=null; if(text){try{data=JSON.parse(text)}catch{data=text}}
+        if(!res.ok){const error=new Error(parseError(typeof data==='string'?{message:data}:data,res.status));error.status=res.status;throw error}
+        return data;
+      }catch(e){
+        lastError=e;
+        const retryable=e?.name==='AbortError'||e?.name==='TypeError'||Number(e?.status)>=500;
+        if(retryable&&attempt+1<maxAttempts){await new Promise(resolve=>setTimeout(resolve,450*(attempt+1)));continue}
+        if(e?.name==='AbortError')throw new Error('Máy chủ phản hồi quá chậm sau 2 lần thử. Hãy thử lại sau ít phút.');
+        if(e?.name==='TypeError')throw new Error('Không kết nối được máy chủ đăng nhập. Kiểm tra mạng rồi thử lại.');
+        throw e;
+      }finally{clearTimeout(timer)}
+    }
+    throw lastError||new Error('Yêu cầu không hoàn tất. Hãy thử lại.');
   }
   function normalizeSession(data){
     if(!data?.access_token)return null;
@@ -94,7 +103,12 @@
       const data=await request('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:{refresh_token:session.refresh_token},auth:false});
       const next=normalizeSession(data); if(!next)throw new Error('Không làm mới được phiên đăng nhập.');
       saveSession(next); updateUI(); return next;
-    }catch(e){saveSession(null);updateUI();emit();return null}
+    }catch(e){
+      const invalidSession=[400,401,403].includes(Number(e?.status));
+      if(invalidSession){saveSession(null);updateUI();emit()}
+      else console.warn('Session refresh temporarily failed; keeping the saved session for retry.',e);
+      return null;
+    }
   }
   async function ensureFreshSession(){
     if(!session)return null;
